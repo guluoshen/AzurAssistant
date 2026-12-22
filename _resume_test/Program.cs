@@ -582,6 +582,81 @@ static KiboFarmTask MakeTask(IKiboFarmDriver driver, int startPage, int startSlo
         "T20 ordinary history excludes garbage and ambiguous names");
 }
 
+// T21: 旧截断标题补全后，合法历史按有来源的别名迁移，任意前缀不参与归并。
+{
+    var dir = Path.Combine(root, "t21");
+    var atlasStore = new KiboAtlasStore(Path.Combine(dir, "atlas.json"));
+    var rawAtlas = new KiboAtlasSnapshot(KiboAtlasSnapshot.CurrentSchema, DateTimeOffset.Now, 50,
+    [new KiboAtlasEntry("NO.175", true, "怯", EcoTasks:
+        [new KiboEcoTask("skill", "累计释放怯影之翼主动战斗技能50次", Current: 0, Target: 50, Completed: false)])]);
+    Check(atlasStore.Save(rawAtlas), "T21 legacy atlas fixture saved");
+    var upgraded = atlasStore.Load()!;
+    Check(upgraded.Entries[0] is { Name: "怯影之翼", TruncatedName: "怯" },
+        "T21 expansion retains the exact observed legacy title");
+    var history = new KiboFarmHistoryStore(Path.Combine(dir, "history.json"));
+    Check(history.Save(new KiboFarmHistorySnapshot(KiboFarmHistorySnapshot.CurrentSchema,
+        rawAtlas.ScannedAt, DateTimeOffset.Now, new Dictionary<string, KiboFarmHistoryEntry>
+        {
+            ["怯"] = new(30, DateTimeOffset.Now), ["怯影"] = new(50, DateTimeOffset.Now),
+            ["###"] = new(50, DateTimeOffset.Now)
+        })), "T21 legacy history fixture saved");
+    var filter = new KiboFarmAtlasFilter(upgraded, history);
+    Check(filter.TryResolveExact("怯", out var fullName) && fullName == "怯影之翼"
+        && !filter.IsRecognized("怯影") && filter.GetRemainingCasts("怯影之翼") == 20,
+        "T21 observed old title retains 30 casts while unrelated prefixes and garbage remain excluded");
+    Check(filter.RecordBatchCompleted(["怯影之翼"], 2), "T21 history update after migration succeeds");
+    var migrated = history.Load()!;
+    Check(migrated.Records.Count == 1 && migrated.Records["怯影之翼"].AddedCasts == 32,
+        "T21 next history save retains old casts under the full canonical title");
+    Check(atlasStore.Save(upgraded) && atlasStore.Load()!.Entries[0].TruncatedName == "怯",
+        "T21 observed title provenance survives normalized atlas save and reload");
+    var reloaded = new KiboFarmAtlasFilter(atlasStore.Load()!, history);
+    Check(reloaded.GetRemainingCasts("怯影之翼") == 18
+        && reloaded.RecordBatchCompleted(["怯影之翼"], 1)
+        && history.Load()!.Records["怯影之翼"].AddedCasts == 33,
+        "T21 repeated migration does not drop or double-count canonical history");
+
+    var forged = upgraded with { Entries = [upgraded.Entries[0] with { TruncatedName = "垃圾" }] };
+    var forgedFilter = new KiboFarmAtlasFilter(forged, history);
+    Check(!forgedFilter.TryResolveExact("垃圾", out _) && !forgedFilter.TryResolveExact("怯", out _),
+        "T21 non-prefix provenance and unobserved prefixes never become aliases");
+    var collisionAtlas = upgraded with { Entries = [upgraded.Entries[0], new KiboAtlasEntry("NO.176", true, "怯",
+        EcoTasks: [new KiboEcoTask("skill", "主动技", Current: 0, Target: 50, Completed: false)])] };
+    var collision = new KiboFarmAtlasFilter(collisionAtlas, history);
+    Check(!collision.TryResolveExact("怯", out _), "T21 observed-title alias collision is rejected");
+}
+
+// T22: 过滤模式的配置轮次限制单段，不限制刷满前的总段数；预算需覆盖全部分段。
+{
+    var method = typeof(AzurAssistant.Composition.AutomationController).GetMethod("KiboFarmBudgetMinutes",
+        BindingFlags.NonPublic | BindingFlags.Static)!;
+    double Budget(AssistantSettings settings, int max = 50) => (double)method.Invoke(null, [settings, max])!;
+    var single = new AssistantSettings { KiboStartPage = 1, KiboStartSlot = 1, KiboEndPage = 1,
+        KiboEndSlot = 1, KiboRounds = 1, KiboAtlasFilterEnabled = true };
+    var history = new KiboFarmHistoryStore(Path.Combine(root, "t22", "history.json"));
+    var driver = new FakeDriver { PageNames = Names("苗鸡") };
+    var atlas = MakeAtlas("苗鸡");
+    var result = await MakeTask(driver, 1, 1, 1, 1, 1, null,
+        (_, _) => Task.FromResult(new KiboFarmAtlasFilter(atlas, history)))
+        .ExecuteAsync(MakeContext(new List<string>()), CancellationToken.None);
+    Check(result.Success && driver.StartChallenges == 50 && driver.RoundsExitedNormal == 50,
+        "T22 one-round filtered setting still executes 50 segments to reach skill max");
+    var minimumSeconds = driver.StartChallenges * 8.9 + driver.RoundsExitedNormal * 12;
+    Check(Budget(single) * 60 >= minimumSeconds,
+        "T22 filtered budget covers all round and per-segment driver time");
+    Check(Budget(single) > Budget(single with { KiboRounds = 50 })
+        && Budget(single with { KiboRounds = 50 }) * 60 >= 50 * 12 + 8.9,
+        "T22 smaller configured chunks reserve more transition time without losing full-round allowance");
+    Check(Budget(single, 100) > Budget(single) && Budget(single, 0) == Budget(single),
+        "T22 budget respects snapshot skill max and invalid max falls back to default");
+    var plain = single with { KiboAtlasFilterEnabled = false, KiboEndSlot = 6, KiboRounds = 5 };
+    Check(Budget(plain) == 11 && Budget(plain, 100) == 11,
+        "T22 ordinary mode retains two-group configured-round budget independent of atlas max");
+    Check(Budget(single with { KiboEndPage = KiboFarmPlan.MaxPage, KiboEndSlot = KiboFarmPlan.SlotsPerPage })
+        == AzurAssistant.Composition.AutomationController.KiboFarmBudgetCeilingMinutes,
+        "T22 filtered long-range budget retains 12-hour cap");
+}
+
 Console.WriteLine($"ASSERTIONS: {assertions}; FAILURES: {failures}");
 Console.WriteLine(failures == 0 ? "ALL TESTS PASSED" : $"{failures} TEST(S) FAILED");
 return failures == 0 ? 0 : 1;
